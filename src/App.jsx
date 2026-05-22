@@ -1,15 +1,18 @@
 import { useState, useEffect, useCallback } from "react";
+import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://meirbbqymathpfzvrgmo.supabase.co";
 const SUPABASE_KEY = "sb_publishable_5Omqnsc3GEJ_1VS2ccvMcw_tdA5v6Gt";
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+const SESSION_KEY = "my-planner-session";
 
-const api = async (path, method = "GET", body = null) => {
+const api = async (path, method = "GET", body = null, token = SUPABASE_KEY) => {
   console.log(`[api] ${method} ${path}`, body ? { bodyPreview: String(body).slice(0, 200) } : {});
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     method,
     headers: {
       apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
+      Authorization: `Bearer ${token || SUPABASE_KEY}`,
       "Content-Type": "application/json",
       Prefer: method === "POST" ? "return=representation" : undefined,
     },
@@ -201,12 +204,34 @@ export default function Planner() {
   const [curDate, setCurDate] = useState(today());
   const [goalInput, setGoalInput] = useState({});
   const [histTab, setHistTab] = useState("Days");
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authMode, setAuthMode] = useState("login");
+  const [authForm, setAuthForm] = useState({ email: "", password: "" });
+  const [authError, setAuthError] = useState("");
+  const [authMessage, setAuthMessage] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(SESSION_KEY);
+      if (saved) setCurrentUser(JSON.parse(saved));
+    } catch {
+      localStorage.removeItem(SESSION_KEY);
+    } finally {
+      setAuthReady(true);
+    }
+  }, []);
+
+  const userId = currentUser?.id || null;
+  const accessToken = null;
 
   const loadData = useCallback(async () => {
+    if (!userId) return;
     try {
       const [t, g] = await Promise.all([
-        api("tasks?select=*&order=created_at.asc"),
-        api("goals?select=*&order=id.asc"),
+        api(`tasks?select=*&user_id=eq.${userId}&order=created_at.asc`),
+        api(`goals?select=*&user_id=eq.${userId}&order=id.asc`),
       ]);
       console.log("[loadData] loaded", { tasks: t && t.length, goals: g && g.length });
       setTasks(t || []);
@@ -214,27 +239,62 @@ export default function Planner() {
       setError(null);
     } catch { setError("Failed to load. Check your connection."); }
     setLoaded(true);
-  }, []);
+  }, [userId]);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => { if (currentUser) loadData(); }, [currentUser, loadData]);
+
+  const submitAuth = async (e) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError("");
+    setAuthMessage("");
+    try {
+      const email = authForm.email.trim();
+      const password = authForm.password;
+      const result = authMode === "signup"
+        ? await supabase.rpc("register_user", { p_email: email, p_password: password })
+        : await supabase.rpc("authenticate_user", { p_email: email, p_password: password });
+      if (result.error) throw result.error;
+      const user = Array.isArray(result.data) ? result.data[0] : result.data;
+      if (!user?.id) throw new Error("Authentication failed.");
+      setCurrentUser(user);
+      localStorage.setItem(SESSION_KEY, JSON.stringify(user));
+      setAuthForm({ email: "", password: "" });
+    } catch (err) {
+      setAuthError(err?.message || "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const signOut = async () => {
+    localStorage.removeItem(SESSION_KEY);
+    setCurrentUser(null);
+    setTasks([]);
+    setGoals([]);
+    setLoaded(false);
+    setError(null);
+  };
 
   const addTask = async (scope, text) => {
+    if (!userId) return;
     const task = { id: uid(), scope, text, done: false, created_at: Date.now(), completed_at: null };
+    const payload = { ...task, user_id: userId };
     console.log("[addTask] optimistic add", task);
     setTasks(p => [...p, task]);
-    try { const res = await api("tasks", "POST", task); console.log("[addTask] api result", res); } catch (e) { console.error("[addTask] api error", e); loadData(); }
+    try { const res = await api("tasks", "POST", payload); console.log("[addTask] api result", res); } catch (e) { console.error("[addTask] api error", e); loadData(); }
   };
 
   const toggleTask = async (id) => {
     const task = tasks.find(t => t.id === id);
     const updated = { ...task, done: !task.done, completed_at: !task.done ? Date.now() : null };
     setTasks(p => p.map(t => t.id === id ? updated : t));
-    try { await api(`tasks?id=eq.${id}`, "PATCH", { done: updated.done, completed_at: updated.completed_at }); } catch (e) { console.error("[toggleTask] api error", e); loadData(); }
+    try { await api(`tasks?id=eq.${id}&user_id=eq.${userId}`, "PATCH", { done: updated.done, completed_at: updated.completed_at }); } catch (e) { console.error("[toggleTask] api error", e); loadData(); }
   };
 
   const deleteTask = async (id) => {
     setTasks(p => p.filter(t => t.id !== id));
-    try { await api(`tasks?id=eq.${id}`, "DELETE"); } catch (e) { console.error("[deleteTask] api error", e); loadData(); }
+    try { await api(`tasks?id=eq.${id}&user_id=eq.${userId}`, "DELETE"); } catch (e) { console.error("[deleteTask] api error", e); loadData(); }
   };
 
   const tasksFor = scope => tasks.filter(t => t.scope === scope);
@@ -242,10 +302,11 @@ export default function Planner() {
   const doneFor = scope => tasksFor(scope).filter(t => t.done);
 
   const addGoal = async () => {
+    if (!userId) return;
     const text = (goalInput["_text"] || "").trim();
     const month_key = goalInput["_month"] || next3Months()[0].key;
     if (!text) return;
-    const goal = { id: uid(), month_key, text, status: "Not Started" };
+    const goal = { id: uid(), month_key, text, status: "Not Started", user_id: userId };
     setGoals(p => [...p, goal]);
     setGoalInput(p => ({ ...p, _text: "" }));
     try { await api("goals", "POST", goal); } catch { loadData(); }
@@ -253,26 +314,26 @@ export default function Planner() {
 
   const deleteGoal = async (id) => {
     setGoals(p => p.filter(g => g.id !== id));
-    try { await api(`goals?id=eq.${id}`, "DELETE"); } catch { loadData(); }
+    try { await api(`goals?id=eq.${id}&user_id=eq.${userId}`, "DELETE"); } catch { loadData(); }
   };
 
   const updateTaskText = async (id, text) => {
     console.log("[updateTaskText]", id, text);
     setTasks(p => p.map(t => t.id === id ? { ...t, text } : t));
-    try { await api(`tasks?id=eq.${id}`, "PATCH", { text }); } catch (e) { console.error("[updateTaskText] api error", e); loadData(); }
+    try { await api(`tasks?id=eq.${id}&user_id=eq.${userId}`, "PATCH", { text }); } catch (e) { console.error("[updateTaskText] api error", e); loadData(); }
   };
 
   const updateGoalText = async (id, text) => {
     console.log("[updateGoalText]", id, text);
     setGoals(p => p.map(g => g.id === id ? { ...g, text } : g));
-    try { await api(`goals?id=eq.${id}`, "PATCH", { text }); } catch (e) { console.error("[updateGoalText] api error", e); loadData(); }
+    try { await api(`goals?id=eq.${id}&user_id=eq.${userId}`, "PATCH", { text }); } catch (e) { console.error("[updateGoalText] api error", e); loadData(); }
   };
 
   const cycleStatus = async (id) => {
     const goal = goals.find(g => g.id === id);
     const status = STATUSES[(STATUSES.indexOf(goal.status) + 1) % STATUSES.length];
     setGoals(p => p.map(g => g.id === id ? { ...g, status } : g));
-    try { await api(`goals?id=eq.${id}`, "PATCH", { status }); } catch { loadData(); }
+    try { await api(`goals?id=eq.${id}&user_id=eq.${userId}`, "PATCH", { status }); } catch { loadData(); }
   };
 
   const navigate = (dir) => {
@@ -298,6 +359,34 @@ export default function Planner() {
   doneGoals.forEach(g => { if (!byGoalMonth[g.month_key]) byGoalMonth[g.month_key] = []; byGoalMonth[g.month_key].push(g); });
   const goalMonthKeys = Object.keys(byGoalMonth).sort((a, b) => b.localeCompare(a));
 
+  if (!authReady) return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "100vh", color: "#666" }}>Loading session…</div>
+  );
+
+  if (!currentUser) return (
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px", background: "linear-gradient(180deg, #f7f6ff 0%, #f5f4f0 100%)" }}>
+      <form onSubmit={submitAuth} style={{ width: "100%", maxWidth: "420px", background: "#fff", borderRadius: "20px", padding: "28px", boxShadow: "0 12px 30px rgba(0,0,0,0.08)" }}>
+        <h1 style={{ margin: 0, fontSize: "1.5rem", color: "#1a1a1a" }}>{authMode === "login" ? "Sign in" : "Create account"}</h1>
+        <p style={{ margin: "8px 0 20px", color: "#666", fontSize: "0.9rem" }}>Your tasks and goals are shown only for your account.</p>
+        <div style={{ display: "grid", gap: "12px" }}>
+          <input type="email" placeholder="Email" value={authForm.email} onChange={e => setAuthForm(p => ({ ...p, email: e.target.value }))}
+            style={{ padding: "12px 14px", borderRadius: "10px", border: "1.5px solid #ddd", fontSize: "0.95rem" }} />
+          <input type="password" placeholder="Password" value={authForm.password} onChange={e => setAuthForm(p => ({ ...p, password: e.target.value }))}
+            style={{ padding: "12px 14px", borderRadius: "10px", border: "1.5px solid #ddd", fontSize: "0.95rem" }} />
+          {authError && <div style={{ color: "#b00020", fontSize: "0.88rem" }}>{authError}</div>}
+          {authMessage && <div style={{ color: "#276749", fontSize: "0.88rem" }}>{authMessage}</div>}
+          <button type="submit" disabled={authBusy} style={{ padding: "12px 14px", borderRadius: "10px", border: "none", background: PURPLE, color: "#fff", fontWeight: 700, cursor: "pointer" }}>
+            {authBusy ? "Please wait…" : authMode === "login" ? "Sign in" : "Sign up"}
+          </button>
+          <button type="button" onClick={() => setAuthMode(m => m === "login" ? "signup" : "login")}
+            style={{ padding: "10px 14px", borderRadius: "10px", border: "1.5px solid #ddd", background: "#fff", color: "#333", cursor: "pointer" }}>
+            {authMode === "login" ? "Need an account? Sign up" : "Already have an account? Sign in"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
   if (!loaded) return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", fontFamily: "sans-serif", gap: "12px" }}>
       <div style={{ width: "36px", height: "36px", border: `3px solid ${PURPLE}`, borderTop: "3px solid transparent", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
@@ -310,10 +399,14 @@ export default function Planner() {
     <div style={{ minHeight: "100vh", background: "#f5f4f0", fontFamily: "'Segoe UI', sans-serif", display: "flex", flexDirection: "column" }}>
       <div style={{ background: "#fff", borderBottom: "1.5px solid #eee", padding: "12px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 10, flexWrap: "wrap", gap: "8px" }}>
         <span style={{ fontWeight: 800, fontSize: "1.1rem", color: PURPLE }}>📋 Planner</span>
-        <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
-          {VIEWS.map(v => (
-            <button key={v} onClick={() => setView(v)} style={{ padding: "5px 12px", borderRadius: "20px", border: "none", cursor: "pointer", fontSize: "0.78rem", fontWeight: 600, background: view === v ? PURPLE : "#eee", color: view === v ? "#fff" : "#555", whiteSpace: "nowrap" }}>{v}</button>
-          ))}
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: "0.78rem", color: "#666" }}>{currentUser?.email}</span>
+          <button onClick={signOut} style={{ padding: "5px 10px", borderRadius: "20px", border: "1px solid #ddd", background: "#fff", cursor: "pointer", fontSize: "0.78rem", fontWeight: 600 }}>Sign out</button>
+          <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
+            {VIEWS.map(v => (
+              <button key={v} onClick={() => setView(v)} style={{ padding: "5px 12px", borderRadius: "20px", border: "none", cursor: "pointer", fontSize: "0.78rem", fontWeight: 600, background: view === v ? PURPLE : "#eee", color: view === v ? "#fff" : "#555", whiteSpace: "nowrap" }}>{v}</button>
+            ))}
+          </div>
         </div>
       </div>
 
